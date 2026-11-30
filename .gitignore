@@ -36,3 +36,6 @@ Thumbs.db
 # Project-specific
 adobe_stock_upload.csv
 shutterstock_upload.csv
+
+# Django web
+data/

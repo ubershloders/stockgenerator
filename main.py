@@ -1,27 +1,51 @@
 import base64
 import csv
 import json
+import mimetypes
+import os
 import sys
+import time
 from pathlib import Path
 from typing import List
 
 import requests
 
 # API Configuration
-OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL = "qwen2.5vl:7b"
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_URL = f"{OLLAMA_BASE_URL}/api/generate"
+MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5vl:7b")
+
+# If OPENROUTER_API_KEY is set, OpenRouter is used instead of Ollama
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free")
+_health_cache = {"at": 0.0, "ok": False}
 
 
 def check_ollama_health() -> bool:
-    """Check if the Ollama server is reachable, without waiting on model inference."""
+    """Check if the LLM backend is reachable, without waiting on model inference."""
+    if OPENROUTER_API_KEY:
+        # cached so the UI's 2s polling doesn't hit OpenRouter every time
+        if time.monotonic() - _health_cache["at"] > 60:
+            try:
+                r = requests.get(f"{OPENROUTER_BASE_URL}/key", headers=_openrouter_headers(), timeout=5)
+                _health_cache["ok"] = r.status_code == 200
+            except Exception:
+                _health_cache["ok"] = False
+            _health_cache["at"] = time.monotonic()
+        return _health_cache["ok"]
     try:
         # /api/tags just lists installed models - it answers instantly even while
         # Ollama is mid-inference on another request, unlike /api/generate which
         # would queue behind it and falsely look "offline" under load.
-        response = requests.get("http://localhost:11434/api/tags", timeout=2)
+        response = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=2)
         return response.status_code == 200
     except Exception:
         return False
+
+def _openrouter_headers() -> dict:
+    return {"Authorization": f"Bearer {OPENROUTER_API_KEY}"}
+
 
 # Output files
 ADOBE_CSV_OUTPUT = "adobe_stock_upload.csv"
@@ -128,19 +152,37 @@ def _request_image_metadata(image_path: str) -> dict:
         "commercial licensing without a release. Otherwise set it to false."
     )
 
-    payload = {
-        "model": MODEL,
-        "prompt": prompt,
-        "images": [image_base64],
-        "format": "json",
-        "stream": False,
-        "options": {"num_ctx": 8192},
-    }
-
-    response = requests.post(OLLAMA_URL, json=payload, timeout=180)
-    response.raise_for_status()
-
-    raw = response.json().get("response", "")
+    if OPENROUTER_API_KEY:
+        mime = mimetypes.guess_type(image_path)[0] or "image/jpeg"
+        payload = {
+            "model": OPENROUTER_MODEL,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{image_base64}"}},
+            ]}],
+        }
+        response = requests.post(
+            f"{OPENROUTER_BASE_URL}/chat/completions",
+            json=payload, headers=_openrouter_headers(), timeout=180,
+        )
+        response.raise_for_status()
+        raw = response.json()["choices"][0]["message"]["content"] or ""
+        # some models wrap the JSON in prose or ```json fences
+        start, end = raw.find("{"), raw.rfind("}")
+        if start != -1 and end > start:
+            raw = raw[start:end + 1]
+    else:
+        payload = {
+            "model": MODEL,
+            "prompt": prompt,
+            "images": [image_base64],
+            "format": "json",
+            "stream": False,
+            "options": {"num_ctx": 8192},
+        }
+        response = requests.post(OLLAMA_URL, json=payload, timeout=180)
+        response.raise_for_status()
+        raw = response.json().get("response", "")
 
     try:
         data = json.loads(raw)
@@ -164,6 +206,8 @@ def generate_image_metadata(image_path: str, retries: int = 1) -> dict:
         except requests.exceptions.HTTPError as e:
             last_error = e
             print(f"HTTP Error: {e.response.status_code} - {e.response.text}")
+            if e.response.status_code == 429:
+                time.sleep(10)  # free-tier rate limit
         except Exception as e:
             last_error = e
             print(f"Error generating metadata for {image_path} (attempt {attempt + 1}): {e}")

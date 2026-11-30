@@ -1,0 +1,43 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: stockmaker-data}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 10Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: stockmaker}
+spec:
+  replicas: 1   # SQLite + in-process queue, keep at 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: stockmaker}}
+  template:
+    metadata: {labels: {app: stockmaker}}
+    spec:
+      securityContext: {fsGroup: 10001}
+      containers:
+        - name: web
+          image: stockmaker:latest   # replace with your registry image
+          ports: [{containerPort: 8000}]
+          env:
+            - {name: OPENROUTER_MODEL, value: "google/gemma-3-27b-it:free"}  # any vision model on OpenRouter
+            - name: OPENROUTER_API_KEY
+              valueFrom: {secretKeyRef: {name: stockmaker, key: openrouter-api-key}}
+            - {name: ALLOWED_HOSTS, value: "*"}
+            # - {name: CSRF_TRUSTED_ORIGINS, value: "https://stockmaker.example.com"}
+            - name: SECRET_KEY
+              valueFrom: {secretKeyRef: {name: stockmaker, key: secret-key}}
+          volumeMounts: [{name: data, mountPath: /data}]
+          readinessProbe: {httpGet: {path: /healthz, port: 8000}}
+          livenessProbe: {httpGet: {path: /healthz, port: 8000}}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: stockmaker-data}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: stockmaker}
+spec:
+  selector: {app: stockmaker}
+  ports: [{port: 80, targetPort: 8000}]

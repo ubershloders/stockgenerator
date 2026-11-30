@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{ csrf_token }}">
+<title>StockMaker - Stock Image CSV Generator</title>
+<style>
+  :root { --accent:#fda029; --green:#2ecc71; --red:#e74c3c; --muted:#8e8e93;
+          --bg:#1c1c1e; --base:#2c2c2e; --mid:#48484a; --text:#f2f2f7; }
+  * { box-sizing: border-box; }
+  body { margin:0; height:100vh; display:flex; background:var(--bg); color:var(--text);
+         font:14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .left { flex:1; min-width:340px; padding:20px; display:flex; flex-direction:column; gap:15px; overflow:auto; }
+  .right { flex:3; padding:15px; display:flex; flex-direction:column; gap:10px; min-width:0; }
+  h1 { margin:0; font-size:24px; color:var(--accent); }
+  h2 { margin:0; font-size:16px; color:var(--accent); }
+  .sub, .tip { color:var(--muted); }
+  #drop { border:2px dashed var(--mid); border-radius:12px; background:var(--base); padding:15px 20px;
+          text-align:center; min-height:120px; }
+  #drop.drag { border-color:var(--accent); }
+  #drop .icon { font-size:32px; }
+  #drop .main { font-size:16px; font-weight:bold; margin:6px 0; }
+  button, .btn { background:var(--base); color:var(--text); border:1px solid var(--mid); border-radius:6px;
+                 padding:6px 14px; font-size:13px; cursor:pointer; text-decoration:none; display:inline-block; }
+  button:disabled { opacity:.4; cursor:default; }
+  button:hover:not(:disabled), .btn:hover { border-color:var(--accent); }
+  table { width:100%; border-collapse:collapse; }
+  td, th { padding:3px 6px; text-align:left; }
+  th { color:var(--muted); font-weight:normal; border-bottom:1px solid var(--mid); }
+  tr:nth-child(even) td { background:rgba(255,255,255,.03); }
+  td.fn { width:100%; word-break:break-all; }
+  td.st { white-space:nowrap; }
+  #queue { display:none; max-height:260px; overflow:auto; text-align:left; margin-top:8px; }
+  #thumb { width:100%; max-width:840px; aspect-ratio:16/9; background:var(--base); border:1px solid var(--mid);
+           border-radius:8px; display:flex; align-items:center; justify-content:center; color:var(--muted);
+           overflow:hidden; align-self:center; }
+  #thumb img { width:100%; height:100%; object-fit:contain; display:none; transition:filter .4s ease-in-out; }
+  #thumb img.blur { filter:blur(24px); }
+  .pill { align-self:flex-start; display:flex; gap:8px; align-items:center; background:var(--base);
+          border:1px solid var(--mid); border-radius:14px; padding:6px 12px; }
+  #dot { font-size:14px; color:var(--red); }
+  #dot.on { color:var(--green); }
+  #bar { display:none; position:relative; height:20px; background:var(--base); border:1px solid var(--mid);
+         border-radius:6px; overflow:hidden; }
+  #bar .fill { height:100%; width:0; background:var(--accent); transition:width .3s; }
+  #bar .txt { position:absolute; inset:0; text-align:center; line-height:20px; font-size:12px; }
+  #log { flex:1; overflow:auto; background:var(--base); border:1px solid var(--mid); border-radius:6px;
+         padding:8px; font:11px Menlo, Consolas, monospace; white-space:pre-wrap; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  @media (max-width: 900px) { body { flex-direction:column; height:auto; } .right { min-height:60vh; } }
+</style>
+</head>
+<body>
+<div class="left">
+  <h1>StockTAGMaker by ubersholder</h1>
+  <div class="sub">Generate CSV files for stock platforms</div>
+
+  <div id="drop">
+    <div id="dropHint">
+      <div class="icon">📁</div>
+      <div class="main">Drag images here</div>
+      <div class="sub">JPG, PNG, GIF, BMP supported</div>
+      <p><button id="browse">Browse Files…</button></p>
+    </div>
+    <div id="queue"><table><thead><tr><th>#</th><th>File</th><th>Status</th></tr></thead><tbody id="qbody"></tbody></table></div>
+  </div>
+  <input id="picker" type="file" accept=".jpg,.jpeg,.png,.gif,.bmp" multiple hidden>
+
+  <div id="thumb"><span id="thumbTxt">Waiting for images…</span><img id="thumbImg" alt=""></div>
+  <div class="tip">💡 Tip: Supports multiple images at once</div>
+</div>
+
+<div class="right">
+  <div class="pill"><span id="dot">●</span><span id="llm">LLM Status: Connecting...</span></div>
+  <div id="bar"><div class="fill" id="fill"></div><div class="txt" id="barTxt"></div></div>
+  <h2>Processing Log</h2>
+  <div id="log"></div>
+  <div class="row">
+    <button id="clear">Clear Log</button>
+    <button id="cancel" disabled>Cancel Processing</button>
+    <button id="reset" disabled>New Batch</button>
+    <a class="btn" id="dlAdobe" style="display:none">⬇ Adobe CSV</a>
+    <a class="btn" id="dlShutter" style="display:none">⬇ Shutterstock CSV</a>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const EXT = /\.(jpe?g|png|gif|bmp)$/i;
+const CSRF = document.querySelector('meta[name=csrf-token]').content;
+const LABEL = { queued:"⏳ Queued", processing:"🔄 Processing", done:"✅ Done", error:"❌ Error", cancelled:"⏹ Cancelled" };
+let batchId = localStorage.getItem("batchId");
+let lastLog = 0, timer = null, active = false, thumbItem = null;
+
+function log(msg, t) {
+  const el = $("log");
+  const ts = (t ? new Date(t) : new Date()).toTimeString().slice(0, 8);
+  el.textContent += (msg && !msg.startsWith("=") ? `[${ts}] ${msg}` : msg) + "\n";
+  el.scrollTop = el.scrollHeight;
+}
+
+async function checkHealth() {
+  let ok = false;
+  try { ok = (await (await fetch("/api/health")).json()).online; } catch (e) {}
+  $("dot").classList.toggle("on", ok);
+  $("llm").textContent = ok ? "LLM Status: Online" : "LLM Status: Offline";
+}
+
+async function upload(files) {
+  files = [...files].filter(f => EXT.test(f.name));
+  if (!files.length) return log("❌ No valid image files found.");
+  if (active) return log("⏳ Already processing... please wait.");
+  log(`⬆ Uploading ${files.length} image(s)...`);
+  const fd = new FormData();
+  files.forEach(f => fd.append("files", f));
+  try {
+    const r = await fetch("/api/batches", { method:"POST", body:fd, headers:{ "X-CSRFToken": CSRF } });
+    const data = await r.json();
+    if (!r.ok) return log("❌ " + (data.error || "Upload failed"));
+    batchId = data.id;
+    localStorage.setItem("batchId", batchId);
+    lastLog = 0; thumbItem = null;
+    startPolling();
+  } catch (e) { log("❌ Upload failed: " + e); }
+}
+
+function startPolling() {
+  clearInterval(timer);
+  poll();
+  timer = setInterval(poll, 1000);
+}
+
+async function poll() {
+  if (!batchId) return;
+  let r;
+  try { r = await fetch(`/api/batches/${batchId}?since=${lastLog}`); } catch (e) { return; }
+  if (r.status === 404) { active = false; resetBatch(); return; }
+  render(await r.json());
+}
+
+function render(d) {
+  if (d.id !== batchId) return;  // stale poll after a reset
+  d.logs.forEach(l => { log(l.m, l.t); lastLog = l.id; });
+  active = d.status === "queued" || d.status === "running";
+
+  $("dropHint").style.display = "none";
+  $("queue").style.display = "block";
+  const body = $("qbody");
+  body.textContent = "";
+  d.items.forEach((it, i) => {
+    const tr = body.insertRow();
+    tr.insertCell().textContent = i + 1;
+    const fn = tr.insertCell(); fn.className = "fn"; fn.textContent = it.filename;
+    const st = tr.insertCell(); st.className = "st"; st.textContent = LABEL[it.status] || it.status;
+  });
+
+  $("bar").style.display = active ? "block" : "none";
+  $("fill").style.width = (d.total ? 100 * d.finished / d.total : 0) + "%";
+  $("barTxt").textContent = `${d.finished} / ${d.total} images`;
+  $("cancel").disabled = !active || d.cancel_requested;
+  $("reset").disabled = active;
+
+  const anyDone = d.items.some(i => i.status === "done");
+  for (const [id, kind] of [["dlAdobe", "adobe"], ["dlShutter", "shutterstock"]]) {
+    $(id).style.display = anyDone ? "inline-block" : "none";
+    $(id).href = `/batches/${d.id}/${kind}.csv`;
+  }
+
+  const cur = d.items.find(i => i.status === "processing");
+  if (cur && cur.id !== thumbItem) {
+    thumbItem = cur.id;
+    $("thumbImg").src = `/batches/${d.id}/items/${cur.id}/image`;
+    $("thumbImg").style.display = "block";
+    $("thumbTxt").style.display = "none";
+    $("thumbImg").classList.add("blur");
+  } else if (!cur) {
+    $("thumbImg").classList.remove("blur");
+  }
+
+  if (!active) clearInterval(timer);
+}
+
+function resetBatch() {
+  if (active) return;
+  clearInterval(timer);
+  batchId = null; lastLog = 0; thumbItem = null;
+  localStorage.removeItem("batchId");
+  $("dropHint").style.display = "block";
+  $("queue").style.display = "none";
+  $("qbody").textContent = "";
+  $("bar").style.display = "none";
+  $("dlAdobe").style.display = $("dlShutter").style.display = "none";
+  $("thumbImg").style.display = "none";
+  $("thumbImg").removeAttribute("src");
+  $("thumbTxt").style.display = "";
+  $("reset").disabled = true;
+  log("🔄 Reset — ready for new images");
+}
+
+$("reset").onclick = resetBatch;
+$("browse").onclick = () => $("picker").click();
+$("picker").onchange = e => { upload(e.target.files); e.target.value = ""; };
+$("clear").onclick = () => { $("log").textContent = ""; log("📝 Log cleared"); };
+$("cancel").onclick = () => fetch(`/api/batches/${batchId}/cancel`, { method:"POST", headers:{ "X-CSRFToken": CSRF } });
+
+const drop = $("drop");
+["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("drag"); }));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("drag"); }));
+drop.addEventListener("drop", e => upload(e.dataTransfer.files));
+// stop the browser from opening images dropped outside the zone
+["dragover", "drop"].forEach(ev => window.addEventListener(ev, e => e.preventDefault()));
+
+log("🚀 StockMaker started");
+log("Ready to process images...");
+checkHealth();
+setInterval(checkHealth, 2000);
+if (batchId) startPolling();
+</script>
+</body>
+</html>

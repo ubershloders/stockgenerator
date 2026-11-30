@@ -277,6 +277,15 @@ Improvements welcome! Areas for enhancement:
 - [ ] Additional stock platforms
 - [ ] Image preview galleries
 
+## 🌐 Web version (Django, for Kubernetes)
+
+Same workflow in the browser: `stockweb/` (Django) + Ollama as a separate service.
+
+- Local: `pip install -r requirements-web.txt && python manage.py migrate && python manage.py runserver`
+- Config env vars: `OPENROUTER_API_KEY` (uses OpenRouter instead of Ollama), `OPENROUTER_MODEL`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `DATA_DIR`, `SECRET_KEY`, `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`, `RELEASES_NAME`
+- Docker: `docker build -t stockmaker .`
+- Kubernetes: `kubectl apply -f k8s/stockmaker.yaml` (web + PVC, uses OpenRouter; keep web at 1 replica)
+
 ## 📞 Support
 
 For issues:

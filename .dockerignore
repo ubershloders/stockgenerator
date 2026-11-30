@@ -1,0 +1,7 @@
+venv/
+.git/
+*.app/
+data/
+__pycache__/
+app_qt.py
+run_stockmaker.py
