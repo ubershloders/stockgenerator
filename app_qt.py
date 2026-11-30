@@ -4,7 +4,6 @@ StockMaker GUI - PyQt drag and drop application for generating stock CSVs.
 Requires: pip install PyQt6
 """
 
-import csv
 import sys
 import time
 from datetime import datetime
@@ -12,7 +11,7 @@ from pathlib import Path
 from threading import Thread
 
 from PyQt6.QtCore import Qt, pyqtSignal, QObject, QPropertyAnimation, QEasingCurve, QTimer
-from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QFont, QPixmap, QColor
+from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QFont, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -24,14 +23,33 @@ from PyQt6.QtWidgets import (
     QFrame,
     QPushButton,
     QGraphicsBlurEffect,
+    QFileDialog,
+    QProgressBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
+    QAbstractItemView,
 )
 
 from main import (
-    generate_image_description,
-    generate_image_keywords,
+    ADOBE_FIELDNAMES,
+    SHUTTERSTOCK_FIELDNAMES,
+    generate_image_metadata,
     infer_shutterstock_categories,
     check_ollama_health,
+    _load_existing_rows,
+    _write_csv,
 )
+
+# Rely on Qt's native macOS style for chrome/colors (auto light/dark mode).
+# Only the brand accent and the status-dot colors are hardcoded; everything
+# else uses QSS palette() roles so it tracks the system appearance.
+ACCENT_ORANGE = "#fda029"
+ACCENT_GREEN = "#2ecc71"
+ACCENT_RED = "#e74c3c"
+# macOS system secondary-label gray - legible in both light and dark mode,
+# unlike palette(mid) which renders almost invisible against this app's dark base.
+MUTED_TEXT = "#8e8e93"
 
 
 class LogSignals(QObject):
@@ -39,6 +57,10 @@ class LogSignals(QObject):
 
     message = pyqtSignal(str)
     image_ready = pyqtSignal(str)  # Signal with image file path
+    image_done = pyqtSignal()  # Signal that current image finished processing
+    processing_finished = pyqtSignal()
+    progress_updated = pyqtSignal(int, int)  # current, total
+    row_status_updated = pyqtSignal(int, str)  # row index, status text
 
 
 class DropZone(QFrame):
@@ -59,86 +81,107 @@ class DropZone(QFrame):
 
         # Icon/emoji
         self.icon_label = QLabel("📁")
-        self.icon_label.setFont(QFont("Arial", 32))
+        self.icon_label.setFont(QFont("", 32))
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.layout.addWidget(self.icon_label)
 
         # Main text
         self.main_text = QLabel("Drag images here")
-        self.main_font = QFont("Arial", 16)
+        self.main_font = QFont("", 16)
         self.main_font.setBold(True)
         self.main_text.setFont(self.main_font)
         self.main_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.main_text.setStyleSheet("color: #ebdbb2;")
         self.layout.addWidget(self.main_text)
 
         # Subtitle
         self.subtitle = QLabel("JPG, PNG, GIF, BMP supported")
-        self.sub_font = QFont("Arial", 9)
-        self.sub_font.setItalic(True)
+        self.sub_font = QFont("", 11)
         self.subtitle.setFont(self.sub_font)
         self.subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.subtitle.setStyleSheet("color: #928374;")
+        self.subtitle.setStyleSheet(f"color: {MUTED_TEXT};")
         self.layout.addWidget(self.subtitle)
 
-        # File list (hidden initially)
-        self.file_list = QTextEdit()
-        self.file_list.setReadOnly(True)
-        self.file_list.setFont(QFont("Monospace", 9))
-        self.file_list.setVisible(False)
-        self.file_list.setStyleSheet(
+        # Browse button (click-to-select alternative to drag-and-drop)
+        self.browse_btn = QPushButton("Browse Files…")
+        self.browse_btn.setMaximumWidth(160)
+        self.browse_btn.clicked.connect(self.browse_files)
+        self.layout.addWidget(self.browse_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        # File queue table - playlist-style: #, filename, status columns
+        self.file_table = QTableWidget(0, 3)
+        self.file_table.setHorizontalHeaderLabels(["#", "File", "Status"])
+        self.file_table.verticalHeader().setVisible(False)
+        self.file_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.file_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.file_table.setAlternatingRowColors(True)
+        self.file_table.setShowGrid(False)
+        self.file_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        header = self.file_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.file_table.setVisible(False)
+        self.file_table.setStyleSheet(
             """
-            QTextEdit {
-                background-color: transparent;
-                color: #d5c4a1;
+            QTableWidget {
                 border: none;
-                padding: 10px;
+                background-color: transparent;
+                gridline-color: transparent;
             }
         """
         )
-        self.layout.addWidget(self.file_list)
+        self.layout.addWidget(self.file_table)
 
         self.layout.addStretch()
 
         self.setLayout(self.layout)
         self.update_style()
 
+    def browse_files(self):
+        """Open a native file picker as an alternative to drag-and-drop."""
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select images",
+            "",
+            "Images (*.jpg *.jpeg *.png *.gif *.bmp)",
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        if files and self.on_files_dropped:
+            self.on_files_dropped(files)
+
     def show_file_list(self, files):
-        """Show the list of files in the drop zone."""
+        """Populate the queue table with the dropped/selected files."""
         self.files_dropped = True
         self.icon_label.setVisible(False)
         self.main_text.setVisible(False)
         self.subtitle.setVisible(False)
+        self.browse_btn.setVisible(False)
 
-        file_text = "📋 Files in Queue:\n\n"
-        for idx, file_path in enumerate(files, 1):
-            file_text += f"{idx}. {Path(file_path).name}\n"
+        self.file_table.setRowCount(len(files))
+        for row, file_path in enumerate(files):
+            self.file_table.setItem(row, 0, QTableWidgetItem(str(row + 1)))
+            self.file_table.setItem(row, 1, QTableWidgetItem(Path(file_path).name))
+            self.file_table.setItem(row, 2, QTableWidgetItem("⏳ Queued"))
+        self.file_table.setVisible(True)
 
-        self.file_list.setText(file_text)
-        self.file_list.setVisible(True)
+    def set_row_status(self, row: int, status: str):
+        """Update the status column for a given row (0-indexed)."""
+        item = self.file_table.item(row, 2)
+        if item is not None:
+            item.setText(status)
 
     def update_style(self):
         """Update the style based on dragging state."""
-        if self.is_dragging:
-            self.setStyleSheet(
-                """
-                QFrame {
-                    border: 2px dashed #458588;
-                    border-radius: 12px;
-                    background-color: #3c3836;
-                }
-            """
-            )
-        else:
-            self.setStyleSheet(
-                """
-                QFrame {
-                    border: 2px dashed #458588;
-                    border-radius: 12px;
-                    background-color: #3c3836;
-                }
-            """
-            )
+        border_color = "palette(highlight)" if self.is_dragging else "palette(mid)"
+        self.setStyleSheet(
+            f"""
+            QFrame {{
+                border: 2px dashed {border_color};
+                border-radius: 12px;
+                background-color: palette(base);
+            }}
+        """
+        )
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         """Handle drag enter."""
@@ -176,15 +219,15 @@ class StockMakerApp(QMainWindow):
         self.setWindowTitle("StockMaker - Stock Image CSV Generator")
         self.setGeometry(100, 100, 1400, 900)
         self.is_processing = False
+        self.cancel_requested = False
         self.current_progress = 0
         self.max_progress = 15000  # 150 seconds in 100ms increments
 
         # Create signal emitter
         self.log_signals = LogSignals()
 
-        # Create central widget
+        # Create central widget - no stylesheet, so it uses the native window background
         central_widget = QWidget()
-        central_widget.setStyleSheet("background-color: #282828;")
         self.setCentralWidget(central_widget)
 
         # Create main layout
@@ -200,18 +243,17 @@ class StockMakerApp(QMainWindow):
 
         # Title
         title = QLabel("StockTAGMaker by ubersholder")
-        title_font = QFont("Arial", 28)
+        title_font = QFont("", 24)
         title_font.setBold(True)
         title.setFont(title_font)
-        title.setStyleSheet("color: #fda029;")
+        title.setStyleSheet(f"color: {ACCENT_ORANGE};")
         left_layout.addWidget(title)
 
         # Subtitle
         subtitle = QLabel("Generate CSV files for stock platforms")
-        sub_font = QFont("Arial", 11)
-        sub_font.setItalic(True)
+        sub_font = QFont("", 12)
         subtitle.setFont(sub_font)
-        subtitle.setStyleSheet("color: #d5c4a1;")
+        subtitle.setStyleSheet(f"color: {MUTED_TEXT};")
         left_layout.addWidget(subtitle)
         self.drop_zone = DropZone(on_files_dropped=self.process_files)
         left_layout.addWidget(self.drop_zone, 1)
@@ -223,30 +265,25 @@ class StockMakerApp(QMainWindow):
         self.thumbnail_label.setMaximumHeight(471)
         self.thumbnail_label.setMinimumWidth(840)
         self.thumbnail_label.setMaximumWidth(840)
-        self.thumbnail_label.setText("Waiting for images...")
-        self.thumbnail_label.setFont(QFont("Arial", 10))
+        self.thumbnail_label.setText("Waiting for images…")
         self.thumbnail_label.setScaledContents(True)
         self.thumbnail_label.setStyleSheet(
-            """
-            QLabel {
-                background-color: #3c3836;
-                border: 2px solid #458588;
-                border-radius: 6px;
-                color: #928374;
-            }
+            f"""
+            QLabel {{
+                background-color: palette(base);
+                border: 1px solid palette(mid);
+                border-radius: 8px;
+                color: {MUTED_TEXT};
+            }}
         """
         )
         left_layout.addWidget(self.thumbnail_label, alignment=Qt.AlignmentFlag.AlignCenter)
 
         # Info text
         info = QLabel("💡 Tip: Supports multiple images at once")
-        info_font = QFont("Arial", 10)
-        info.setFont(info_font)
-        info.setStyleSheet("color: #d5c4a1; padding: 10px; background-color: #3c3836; border-radius: 5px;")
         left_layout.addWidget(info)
 
         left_panel.setLayout(left_layout)
-        left_panel.setStyleSheet("background-color: #3c3836;")
 
         # Right panel - Log
         right_panel = QFrame()
@@ -254,95 +291,78 @@ class StockMakerApp(QMainWindow):
         right_layout.setContentsMargins(15, 15, 15, 15)
         right_layout.setSpacing(10)
 
-        # LLM Status Indicator (top right)
+        # LLM Status Indicator (top right) - rendered as a rounded pill
         status_container = QFrame()
-        status_container.setStyleSheet("background-color: transparent;")
+        status_container.setStyleSheet(
+            """
+            QFrame {
+                background-color: palette(base);
+                border: 1px solid palette(mid);
+                border-radius: 14px;
+            }
+        """
+        )
         status_layout = QHBoxLayout()
-        status_layout.setContentsMargins(0, 0, 0, 0)
-        status_layout.setSpacing(5)
+        status_layout.setContentsMargins(12, 6, 12, 6)
+        status_layout.setSpacing(8)
 
         # Status circle (colored indicator)
         self.status_circle = QLabel("●")
-        self.status_circle.setFont(QFont("Arial", 16))
-        self.status_circle.setStyleSheet("color: #cc241d;")  # Red by default
-        self.status_circle.setFixedWidth(20)
+        self.status_circle.setFont(QFont("", 14))
+        self.status_circle.setStyleSheet(f"color: {ACCENT_RED};")  # Red by default
+        self.status_circle.setFixedWidth(16)
 
         # Status label
         self.status_label = QLabel("LLM Status: Connecting...")
-        self.status_label.setFont(QFont("Arial", 10))
-        self.status_label.setStyleSheet("color: #d5c4a1;")
 
         status_layout.addWidget(self.status_circle)
         status_layout.addWidget(self.status_label)
         status_layout.addStretch()
         status_container.setLayout(status_layout)
-        right_layout.addWidget(status_container)
+        status_row = QHBoxLayout()
+        status_row.addWidget(status_container)
+        status_row.addStretch()
+        right_layout.addLayout(status_row)
+
+        # Progress bar (hidden until a batch starts) - native macOS chrome
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFormat("%v / %m images")
+        right_layout.addWidget(self.progress_bar)
 
         # Log title
         log_title = QLabel("Processing Log")
-        log_font = QFont("Arial", 14)
+        log_font = QFont("", 16)
         log_font.setBold(True)
         log_title.setFont(log_font)
-        log_title.setStyleSheet("color: #fda029;")
+        log_title.setStyleSheet(f"color: {ACCENT_ORANGE};")
         right_layout.addWidget(log_title)
 
-        # Log text
+        # Log text - native text edit chrome, just monospace for alignment
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
-        self.log_text.setFont(QFont("Monospace", 9))
-        self.log_text.setStyleSheet(
-            """
-            QTextEdit {
-                background-color: #1d2021;
-                color: #b8bb26;
-                border: 2px solid #458588;
-                border-radius: 6px;
-                padding: 10px;
-                selection-background-color: #458588;
-            }
-            QScrollBar:vertical {
-                background-color: #3c3836;
-                width: 12px;
-                border-radius: 6px;
-            }
-            QScrollBar::handle:vertical {
-                background-color: #928374;
-                border-radius: 6px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background-color: #458588;
-            }
-        """
-        )
+        self.log_text.setFont(QFont("Menlo", 11))
         right_layout.addWidget(self.log_text, 1)
+
+        # Buttons row - native macOS buttons, no custom chrome
+        buttons_row = QHBoxLayout()
 
         # Clear button
         clear_btn = QPushButton("Clear Log")
-        clear_btn.setMaximumWidth(100)
         clear_btn.clicked.connect(self.clear_log)
-        clear_btn.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #3c3836;
-                color: #ebdbb2;
-                border: 1px solid #928374;
-                border-radius: 5px;
-                padding: 8px 15px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #504945;
-                border: 1px solid #458588;
-            }
-            QPushButton:pressed {
-                background-color: #282828;
-            }
-        """
-        )
-        right_layout.addWidget(clear_btn)
+        buttons_row.addWidget(clear_btn)
+
+        # Cancel button (only useful while a batch is running)
+        self.cancel_btn = QPushButton("Cancel Processing")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.cancel_processing)
+        buttons_row.addWidget(self.cancel_btn)
+        buttons_row.addStretch()
+
+        right_layout.addLayout(buttons_row)
 
         right_panel.setLayout(right_layout)
-        right_panel.setStyleSheet("background-color: #282828;")
 
         # Add panels to main layout
         main_layout.addWidget(left_panel, 1)
@@ -353,6 +373,10 @@ class StockMakerApp(QMainWindow):
         # Connect signal to slot
         self.log_signals.message.connect(self.log_message)
         self.log_signals.image_ready.connect(self.display_thumbnail)
+        self.log_signals.image_done.connect(self.unblur_thumbnail)
+        self.log_signals.processing_finished.connect(self.on_processing_finished)
+        self.log_signals.progress_updated.connect(self.update_progress)
+        self.log_signals.row_status_updated.connect(self.drop_zone.set_row_status)
 
         # Setup LLM health check timer
         self.health_timer = QTimer()
@@ -392,108 +416,128 @@ class StockMakerApp(QMainWindow):
         self.log("")
 
         # Process in background thread
+        self.cancel_btn.setEnabled(True)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setMaximum(len(image_files))
+        self.progress_bar.setValue(0)
         thread = Thread(target=self.process_images, args=(image_files,))
         thread.daemon = True
         thread.start()
 
+    def cancel_processing(self):
+        """Request cancellation of the current batch; already-processed images stay saved."""
+        if self.is_processing:
+            self.cancel_requested = True
+            self.cancel_btn.setEnabled(False)
+            self.log_signals.message.emit("⏹ Cancelling after current image...")
+
+    def on_processing_finished(self):
+        """Reset UI state once a batch finishes or is cancelled."""
+        self.cancel_btn.setEnabled(False)
+        self.progress_bar.setVisible(False)
+
+    def update_progress(self, current, total):
+        """Slot for receiving progress updates from the background thread."""
+        self.progress_bar.setMaximum(total)
+        self.progress_bar.setValue(current)
+
     def process_images(self, image_files):
         """Process images and generate CSVs."""
         self.is_processing = True
+        self.cancel_requested = False
 
-        adobe_rows = []
-        shutterstock_rows = []
+        # Determine output directory and resume from any previous run so a
+        # cancel/crash mid-batch doesn't force re-processing already-done images.
+        output_dir = image_files[0].parent
+        adobe_csv_path = output_dir / "adobe_stock_upload.csv"
+        shutterstock_csv_path = output_dir / "shutterstock_upload.csv"
+        adobe_rows = _load_existing_rows(adobe_csv_path)
+        shutterstock_rows = _load_existing_rows(shutterstock_csv_path)
 
         for idx, image_path in enumerate(image_files, 1):
+            if self.cancel_requested:
+                self.log_signals.message.emit("⏹ Cancelled — progress so far was saved.")
+                break
+
+            if image_path.name in adobe_rows:
+                self.log_signals.message.emit(
+                    f"[{idx}/{len(image_files)}] ⏭ {image_path.name} already processed, skipping"
+                )
+                self.log_signals.row_status_updated.emit(idx - 1, "⏭ Skipped")
+                self.log_signals.progress_updated.emit(idx, len(image_files))
+                continue
+
             try:
                 self.log_signals.message.emit(
                     f"[{idx}/{len(image_files)}] 🔄 Processing {image_path.name}..."
                 )
+                self.log_signals.row_status_updated.emit(idx - 1, "🔄 Processing")
 
                 # Signal to display thumbnail
                 self.log_signals.image_ready.emit(str(image_path))
 
-                keywords_list = generate_image_keywords(str(image_path))
-                description = generate_image_description(str(image_path))
+                metadata = generate_image_metadata(str(image_path))
+                keywords_list = metadata["keywords"]
+                description = metadata["title"]
                 categories = infer_shutterstock_categories(keywords_list)
+                editorial = metadata.get("editorial", False)
 
                 keywords = ", ".join(keywords_list)
 
-                adobe_rows.append(
-                    {
-                        "Filename": image_path.name,
-                        "Title": description,
-                        "Keywords": keywords,
-                        "Category": "3",
-                        "Releases": "Ivan Karpenko",
-                    }
-                )
+                adobe_rows[image_path.name] = {
+                    "Filename": image_path.name,
+                    "Title": description,
+                    "Keywords": keywords,
+                    "Category": "3",
+                    "Releases": "Ivan Karpenko",
+                }
 
-                shutterstock_rows.append(
-                    {
-                        "Filename": image_path.name,
-                        "Description": description,
-                        "Keywords": keywords,
-                        "Categories": categories,
-                        "Editorial": "no",
-                        "Mature content": "no",
-                        "illustration": "no",
-                    }
-                )
+                shutterstock_rows[image_path.name] = {
+                    "Filename": image_path.name,
+                    "Description": description,
+                    "Keywords": keywords,
+                    "Categories": categories,
+                    "Editorial": "yes" if editorial else "no",
+                    "Mature content": "no",
+                    "illustration": "no",
+                }
 
                 self.log_signals.message.emit(f"✅ {description}")
                 self.log_signals.message.emit(f"   📌 Tags: {len(keywords_list)} keywords")
                 self.log_signals.message.emit(f"   📂 Categories: {categories or 'None'}")
                 self.log_signals.message.emit("")
+                self.log_signals.row_status_updated.emit(idx - 1, "✅ Done")
+                self.log_signals.image_done.emit()
 
             except Exception as e:
                 self.log_signals.message.emit(f"❌ Error processing {image_path.name}:")
                 self.log_signals.message.emit(f"   {str(e)}")
                 self.log_signals.message.emit("")
+                self.log_signals.row_status_updated.emit(idx - 1, "❌ Error")
+                self.log_signals.image_done.emit()
+                self.log_signals.progress_updated.emit(idx, len(image_files))
+                continue
 
-        # Determine output directory
-        output_dir = image_files[0].parent
+            # Write after every image so progress survives a cancel or crash.
+            try:
+                _write_csv(adobe_csv_path, ADOBE_FIELDNAMES, adobe_rows)
+                _write_csv(shutterstock_csv_path, SHUTTERSTOCK_FIELDNAMES, shutterstock_rows)
+            except Exception as e:
+                self.log_signals.message.emit(f"❌ Error writing CSV files: {e}")
+                self.log_signals.message.emit("")
 
-        # Write CSVs
-        try:
-            adobe_csv_path = output_dir / "adobe_stock_upload.csv"
-            with open(adobe_csv_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(
-                    f,
-                    fieldnames=["Filename", "Title", "Keywords", "Category", "Releases"],
-                )
-                writer.writeheader()
-                writer.writerows(adobe_rows)
+            self.log_signals.progress_updated.emit(idx, len(image_files))
 
-            shutterstock_csv_path = output_dir / "shutterstock_upload.csv"
-            with open(shutterstock_csv_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(
-                    f,
-                    fieldnames=[
-                        "Filename",
-                        "Description",
-                        "Keywords",
-                        "Categories",
-                        "Editorial",
-                        "Mature content",
-                        "illustration",
-                    ],
-                )
-                writer.writeheader()
-                writer.writerows(shutterstock_rows)
-
-            self.log_signals.message.emit("=" * 60)
-            self.log_signals.message.emit("✨ SUCCESS! CSV files generated")
-            self.log_signals.message.emit("=" * 60)
-            self.log_signals.message.emit(f"📄 Adobe: {adobe_csv_path.name}")
-            self.log_signals.message.emit(f"📄 Shutterstock: {shutterstock_csv_path.name}")
-            self.log_signals.message.emit(f"📁 Location: {output_dir}")
-            self.log_signals.message.emit("")
-
-        except Exception as e:
-            self.log_signals.message.emit(f"❌ Error writing CSV files: {e}")
-            self.log_signals.message.emit("")
+        self.log_signals.message.emit("=" * 60)
+        self.log_signals.message.emit("✨ DONE! CSV files generated")
+        self.log_signals.message.emit("=" * 60)
+        self.log_signals.message.emit(f"📄 Adobe: {adobe_csv_path.name}")
+        self.log_signals.message.emit(f"📄 Shutterstock: {shutterstock_csv_path.name}")
+        self.log_signals.message.emit(f"📁 Location: {output_dir}")
+        self.log_signals.message.emit("")
 
         self.is_processing = False
+        self.log_signals.processing_finished.emit()
 
     def log(self, message):
         """Append message to log from main thread."""
@@ -530,21 +574,37 @@ class StockMakerApp(QMainWindow):
             # Set the pixmap
             self.thumbnail_label.setPixmap(scaled_pixmap)
 
-            # Create and apply blur effect
-            blur_effect = QGraphicsBlurEffect()
-            blur_effect.setBlurRadius(100)  # Start with heavy blur
-            self.thumbnail_label.setGraphicsEffect(blur_effect)
-
-            # Animate blur from 20 to 0 over 60 seconds
-            self.blur_animation = QPropertyAnimation(blur_effect, b"blurRadius")
-            self.blur_animation.setDuration(100000)  # 95 seconds in milliseconds
-            self.blur_animation.setStartValue(100)
-            self.blur_animation.setEndValue(0)
-            self.blur_animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
-            self.blur_animation.start()
+            # Apply heavy blur; stays blurry until unblur_thumbnail() is called
+            # once processing for this image actually finishes.
+            self.blur_effect = QGraphicsBlurEffect()
+            self.blur_effect.setBlurRadius(24)
+            self.thumbnail_label.setGraphicsEffect(self.blur_effect)
+            self.thumbnail_shown_at = time.monotonic()
 
         except Exception as e:
             self.thumbnail_label.setText(f"Error loading image")
+
+    # Processing can finish in well under this, so without a floor the blur
+    # never gets a frame on screen and the animation looks like it "doesn't work".
+    MIN_BLUR_VISIBLE_MS = 350
+
+    def unblur_thumbnail(self):
+        """Animate the current thumbnail from blurry to sharp."""
+        if not hasattr(self, "blur_effect") or self.blur_effect is None:
+            return
+        elapsed_ms = (time.monotonic() - getattr(self, "thumbnail_shown_at", 0)) * 1000
+        remaining_ms = max(0, int(self.MIN_BLUR_VISIBLE_MS - elapsed_ms))
+        QTimer.singleShot(remaining_ms, self._start_unblur_animation)
+
+    def _start_unblur_animation(self):
+        if not hasattr(self, "blur_effect") or self.blur_effect is None:
+            return
+        self.blur_animation = QPropertyAnimation(self.blur_effect, b"blurRadius")
+        self.blur_animation.setDuration(400)
+        self.blur_animation.setStartValue(self.blur_effect.blurRadius())
+        self.blur_animation.setEndValue(0)
+        self.blur_animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self.blur_animation.start()
 
     def clear_log(self):
         """Clear the log text."""
@@ -556,16 +616,17 @@ class StockMakerApp(QMainWindow):
         is_healthy = check_ollama_health()
 
         if is_healthy:
-            self.status_circle.setStyleSheet("color: #b8bb26;")  # Green
+            self.status_circle.setStyleSheet(f"color: {ACCENT_GREEN};")
             self.status_label.setText("LLM Status: Online")
         else:
-            self.status_circle.setStyleSheet("color: #cc241d;")  # Red
-            self.status_label.setText("LLM Status: Offline")
+            self.status_circle.setStyleSheet(f"color: {ACCENT_RED};")
+            self.status_label.setText("LLM Status: Offline — run 'ollama serve'")
 
 
 def main():
     """Main entry point."""
     app = QApplication(sys.argv)
+    app.setApplicationName("StockMaker")  # used for the native menu bar title
     window = StockMakerApp()
     window.show()
     sys.exit(app.exec())
