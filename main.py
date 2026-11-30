@@ -21,6 +21,19 @@ OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.
 OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free")
 _health_cache = {"at": 0.0, "ok": False}
 
+KEYWORD_META_PROMPT = """
+Rules for generating stock image keywords:
+
+- Only include elements that are clearly visible in the image.
+- Avoid redundant or overlapping synonyms (e.g. building / structure / block).
+- Prefer concrete, specific descriptors over generic terms.
+- Avoid abstract or weak keywords unless they are visually evident.
+- Do not infer location, culture, era, or architectural style unless unmistakable.
+- Avoid keyword stuffing.
+- Accuracy is more important than quantity.
+"""
+
+
 
 def check_ollama_health() -> bool:
     """Check if the LLM backend is reachable, without waiting on model inference."""
@@ -119,37 +132,12 @@ def _request_image_metadata(image_path: str) -> dict:
     image_base64 = load_image(image_path)
 
     prompt = (
-        "Analyze this stock image and respond with ONLY a JSON object, no other text, "
-        'in this exact shape: {"title": "...", "keywords": ["...", "..."], "editorial": false}. '
-        "\n\n"
-        "TITLE: write it like a news headline, not a list of words. It must be a unique, "
-        "detailed sentence or phrase that answers Who, What, When, Where, and Why, and "
-        "captures the mood or concept. Include helpful details about angle, focus, or "
-        "composition (e.g. close-up, aerial view, copy space, horizontal). "
-        "Do not repeat words or phrases. Do not include links, camera info, or trademarks. "
-        "Never merely list keywords as the title.\n"
-        "Good: 'Seamless pattern of a Shiba Inu dog with blue, red and pink floral "
-        "background elements.' "
-        "Bad: 'Dog Pattern' (too short/general) or 'Pattern. Background. Dogs. Flowers.' "
-        "(just a keyword list).\n\n"
-        "KEYWORDS: 15 to 40 lowercase single words or short compound words, specific and "
-        "precise, tailored exactly to this image. List the most important, most "
-        "descriptive keywords FIRST, in descending order of relevance — search ranking "
-        "weighs earlier keywords more heavily. Cover concrete elements shown plus "
-        "broader topics, feelings, concepts, or associations, including composition terms "
-        "like close-up, aerial view, copy space, or horizontal/vertical when relevant. "
-        "Pick one singular or plural form per concept and do not repeat the same word or "
-        "compound word in different forms, do not include unrelated terms, links, camera "
-        "info, or trademarks.\n"
-        "Good: illustration, graphic, color, wallpaper, textile, background, creative, "
-        "design, decorative, art, pattern, modern, yellow, dog, shiba inu, gold, flower, "
-        "blue, natural, seamless, floral.\n"
-        "Bad: repeating variants like dog, dogs, dogging, dogged, doggy, dog standing, dog "
-        "sitting, dog walking, smiling dog, golden dog, or unrelated terms like cats, "
-        "people, doctor, husky.\n\n"
-        "EDITORIAL: set editorial to true only if the image contains recognizable people, "
-        "private property, brand logos, or trademarks that make it unsuitable for "
-        "commercial licensing without a release. Otherwise set it to false."
+        "Analyze this image and generate between 15 and 40 relevant keywords. "
+        "Keywords must be lowercase, single words or short compound words. "
+        "Do not repeat words. Do not include camera info, brands, or unrelated concepts. "
+        "Include both concrete elements and abstract concepts or moods if relevant. "
+        "Return only a comma-separated list."
+        + KEYWORD_META_PROMPT
     )
 
     if OPENROUTER_API_KEY:
